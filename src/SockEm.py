@@ -13,22 +13,22 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
-import subprocess
-import platform
-import sys
-import re
-import socket
-from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
-import time
-import os
-import copy
-import glob
-import json
-import base64
 import argparse
-import socket
+import ctypes
+import functools
 import ipaddress
+import json
+import os
+import platform
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import types
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 
 argp = argparse.ArgumentParser(
@@ -74,22 +74,6 @@ severity_chart = {
     "HIGH":3,
     "CRITICAL":4
 }
-if sys.platform == "win32":
-    # define trusted paths, essential to prevent DLL Search Order Attack
-    system_root = os.getenv("SYSTEMROOT")
-    
-    trusted_path_root = os.path.join(system_root,"System32")
-    
-    taskkill_path = os.path.join(trusted_path_root,"taskkill.exe")
-
-    wmic_path     = os.path.join(trusted_path_root,"wbem","wmic.exe")
-    
-    powershell_path = os.path.join(trusted_path_root,"WindowsPowerShell","v1.0","powershell.exe")
-
-    netstat_path = os.path.join(trusted_path_root, "netstat.exe")
-
-    ping_path = os.path.join(trusted_path_root, "ping.exe")
-
 def ip_list(notation):
     agg_ip = set()
     notation = notation.split(",") 
@@ -108,19 +92,8 @@ def ip_list(notation):
 
 
 def process_enhancement(data: dict):
-    pid = data["ID"]
-    
-    if sys.platform == "win32":
-        parent_pid = subprocess.check_output([wmic_path,
-        "process","where",
-        f"(processid={pid})","get", "parentprocessid"],
-        universal_newlines=True).strip().split("\n")[-1]
-    else:
-        parent_pid = subprocess.check_output(["ps",
-        "-o",
-        "ppid=",pid],universal_newlines=True).strip().split("\n")[-1].strip()    
-    data["PPID"] = parent_pid or None
-    
+    # PPID is collected together with the socket now (no per-match wmic/ps call).
+    data.setdefault("PPID", None)
     return data
 
 def get_outbound_ip():
@@ -143,230 +116,559 @@ def load_receivers():
         "url":INTEGRATE_URL
     }
     
-def parse_ps_data():
-    if sys.platform == "win32":
-        # Powershell power
-        
-        cmd = [
-        powershell_path,
-        "-NoProfile",
-        "-Command","ps | Select-Object Handles, NPM, PM, WS, @{Name='CPU'; Expression={if ($_.CPU -ne $null) {$_.CPU} else {0.0}}},Id,SI,ProcessName | Format-Table -AutoSize"
+# ---------------------------------------------------------------------------
+# Collectors
+#
+# Every platform hands run_scan() the same pair:
+#   sockets - list of dicts: proto, state, src_ip, src_port, dst_ip, dst_port, pid, uid
+#   procs   - {pid: process dict} for the pids that own a socket
+#
+# Ports and pids are strings (PQL compares them as strings). Only LISTEN and
+# ESTABLISHED TCP sockets are reported. Linux and Windows read the OS tables
+# directly and spawn no child processes; macOS has no /proc, so it runs two
+# (lsof for sockets, one batched ps for process details).
+# ---------------------------------------------------------------------------
 
-        ]
-        
-        keys = ["Handles", "NPM(K)", "PM(K)", "Memory_Usage", "CPU(s)","ID", "USER","PROCESSNAME"]
+_V4_MAPPED_PREFIX = b"\x00" * 10 + b"\xff\xff"
 
-    else:  # Linux/macOS
-        # good ol' linux
-        cmd = ["ps","-aux"]
-        keys = ["USER","ID","%CPU","%MEM","VSZ","Memory_Usage","TTY","STAT","START","TIME", "PROCESSNAME"]
 
+def _ip6_str(raw):
+    """16 raw bytes -> text. IPv4-mapped addresses (dual-stack sockets) become plain IPv4."""
+    if raw[:12] == _V4_MAPPED_PREFIX:
+        return socket.inet_ntoa(raw[12:])
+    return socket.inet_ntop(socket.AF_INET6, raw)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_local(ip):
+    """True for loopback / unspecified addresses (127/8, ::1, 0.0.0.0, ::)."""
     try:
-        data = subprocess.check_output(cmd).decode().strip().split("\n")[2:]
-    except subprocess.CalledProcessError as se:
-        print(f"[ERROR] Failed to execute netstat: {e}", file=sys.stderr)
-        return []
-    # now comes the parsing part
-    results = [dict(zip(keys,list(filter(None,items.split(" "))))) for items in data]
-    # converting to K/V basedon processID as the key    
-    process_kv = dict()
-    for result in results:
-        if sys.platform == "win32":
-            if "USER" in result.keys():
-                result["USER"] = "SYSTEM" if result["USER"] == "0" else result["USER"]
-            else:
-                result["USER"] = ""
-            result["Memory_Usage"] = int(float(result["Memory_Usage"] ) / 1024)
-        else:
-            result["Memory_Usage"] = int(float(result["Memory_Usage"] ))
+        addr = ipaddress.ip_address(str(ip).strip("[]"))
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or addr.is_unspecified
 
-        process_kv[result["ID"]] = result
-    
-    return process_kv
-    
+
+def _proc_matches(beat, wanted):
+    """PQL process-name match: the short name, the full exe path, or the exe's file name."""
+    if wanted == "*":
+        return True
+    exe = beat.get("EXE") or ""
+    candidates = [beat.get("PROCESSNAME") or "", exe,
+                  exe.replace("\\", "/").rsplit("/", 1)[-1]]
+    if sys.platform == "win32":
+        wanted = wanted.lower()
+        candidates = [c.lower() for c in candidates]
+    return wanted in candidates
+
+
+def _unknown_proc(sock):
+    """Socket whose owner couldn't be resolved (needs root/Administrator)."""
+    user = _linux_user(sock["uid"]) if "uid" in sock else None
+    return {"USER": user, "ID": None, "PPID": None, "PROCESSNAME": None,
+            "EXE": None, "Memory_Usage": None}
+
+
+# ---- Linux: /proc ---------------------------------------------------------
+
+_LINUX_TCP_STATE = {"01": "ESTABLISHED", "0A": "LISTEN"}
+
+
+@functools.lru_cache(maxsize=4096)
+def _linux_addr(hex_ip):
+    """'0100007F' / 32-hex-char IPv6 from /proc/net/tcp* -> text.
+
+    The kernel prints each 32-bit word in host byte order, so rebuilding the
+    network-order bytes works on both little- and big-endian machines.
+    """
+    raw = b"".join(int(hex_ip[i:i + 8], 16).to_bytes(4, sys.byteorder)
+                   for i in range(0, len(hex_ip), 8))
+    return socket.inet_ntoa(raw) if len(raw) == 4 else _ip6_str(raw)
+
+
+def _linux_read_tcp():
+    sockets = []
+    for path, proto in (("/proc/net/tcp", "tcp"), ("/proc/net/tcp6", "tcp6")):
+        try:
+            fh = open(path)
+        except OSError:
+            continue  # e.g. IPv6 disabled
+        with fh:
+            next(fh, None)  # header
+            for line in fh:
+                p = line.split()
+                state = _LINUX_TCP_STATE.get(p[3])
+                if state is None:
+                    continue  # skip TIME_WAIT and friends before decoding anything
+                lip, lport = p[1].split(":")
+                rip, rport = p[2].split(":")
+                sockets.append({
+                    "proto": proto, "state": state,
+                    "src_ip": _linux_addr(lip), "src_port": str(int(lport, 16)),
+                    "dst_ip": _linux_addr(rip), "dst_port": str(int(rport, 16)),
+                    "uid": int(p[7]), "inode": p[9], "pid": None,
+                })
+    return sockets
+
+
+def _linux_resolve_owners(sockets):
+    """Fill in sock['pid'] by matching socket inodes against /proc/<pid>/fd.
+
+    Pids are walked in ascending order (so a listener shared with forked workers
+    is attributed to the parent) and the walk stops as soon as every inode is
+    resolved. Without root only your own processes are visible; the rest stay
+    pid=None and are still reported, with the uid taken from /proc/net/tcp.
+    """
+    pending = {}
+    for s in sockets:
+        if s["inode"] != "0":
+            pending.setdefault(s["inode"], []).append(s)
+    if not pending:
+        return
+    for pid in sorted((n for n in os.listdir("/proc") if n.isdigit()), key=int):
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:  # exited meanwhile, or not ours
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:["):
+                for s in pending.pop(link[8:-1], ()):
+                    s["pid"] = pid
+        if not pending:
+            return
+
+
+@functools.lru_cache(maxsize=256)
+def _linux_user(uid):
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError):
+        return str(uid)
+
+
+@functools.lru_cache(maxsize=1)
+def _linux_consts():
+    mem_kb = 0
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    mem_kb = int(line.split()[1])
+                    break
+    except OSError:
+        pass
+    return os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE") // 1024, mem_kb
+
+
+def _linux_proc_info(pid, uptime):
+    """Process details straight from /proc/<pid> (same fields `ps aux` used to give)."""
+    hz, page_kb, mem_kb = _linux_consts()
+    base = f"/proc/{pid}"
+    try:
+        with open(f"{base}/stat") as fh:
+            raw = fh.read()
+        uid = os.stat(base).st_uid
+    except OSError:
+        return None  # vanished between the socket read and now
+    # comm sits in parentheses and may itself contain spaces or ')'
+    rp = raw.rfind(")")
+    comm = raw[raw.find("(") + 1:rp]
+    f = raw[rp + 2:].split()  # f[0] is field 3 of proc(5)
+    state, ppid, tty_nr = f[0], f[1], int(f[4])
+    cpu_s = (int(f[11]) + int(f[12])) / hz
+    elapsed = max(uptime - int(f[19]) / hz, 0.01)
+    vsz_kb = int(f[20]) // 1024
+    rss_kb = int(f[21]) * page_kb
+    try:
+        exe = os.readlink(f"{base}/exe")  # a trailing " (deleted)" is preserved
+    except OSError:
+        exe = None  # kernel thread, or not permitted
+    tty = "?"
+    if tty_nr:
+        try:
+            link = os.readlink(f"{base}/fd/0")
+            tty = link[5:] if link.startswith("/dev/") else "?"
+        except OSError:
+            pass
+    started = time.localtime(time.time() - elapsed)
+    return {
+        "USER": _linux_user(uid), "ID": pid, "PPID": ppid,
+        "%CPU": f"{100 * cpu_s / elapsed:.1f}",
+        "%MEM": f"{100 * rss_kb / mem_kb:.1f}" if mem_kb else "0.0",
+        "VSZ": str(vsz_kb), "Memory_Usage": rss_kb, "TTY": tty, "STAT": state,
+        "START": time.strftime("%H:%M" if elapsed < 86400 else "%b%d", started),
+        "TIME": f"{int(cpu_s // 60)}:{int(cpu_s % 60):02d}",
+        "PROCESSNAME": comm, "EXE": exe,
+    }
+
+
+def _collect_linux():
+    sockets = _linux_read_tcp()
+    _linux_resolve_owners(sockets)
+    with open("/proc/uptime") as fh:
+        uptime = float(fh.read().split()[0])
+    procs = {}
+    for s in sockets:
+        pid = s["pid"]
+        if pid is None:
+            continue
+        if pid not in procs:
+            procs[pid] = _linux_proc_info(pid, uptime)
+        if procs[pid] is None:
+            s["pid"] = None
+    return sockets, {k: v for k, v in procs.items() if v}
+
+
+# ---- macOS: lsof -F (machine-readable) + one batched ps ---------------------
+
+def _lsof_endpoint(text, v6):
+    host, _, port = text.rpartition(":")
+    host = host.strip("[]").split("%")[0]  # drop [fe80::1%lo0] zone ids
+    if host == "*":
+        host = "::" if v6 else "0.0.0.0"
+    return host, port
+
+
+def _parse_lsof_f(text):
+    """Parse `lsof -F pLftnT` output: one field per line, first char is the tag.
+
+    'p' opens a process set, 'f' opens a file set inside it.
+    """
+    sockets, pid, user, cur = [], None, None, {}
+
+    def flush():
+        name, state = cur.get("n"), cur.get("st")
+        if not name or state not in ("LISTEN", "ESTABLISHED"):
+            return
+        v6 = cur.get("t") == "IPv6"
+        local, _, remote = name.partition("->")
+        src_ip, src_port = _lsof_endpoint(local, v6)
+        dst_ip, dst_port = _lsof_endpoint(remote, v6) if remote else (
+            "::" if v6 else "0.0.0.0", "0")
+        sockets.append({"proto": "tcp6" if v6 else "tcp", "state": state,
+                        "src_ip": src_ip, "src_port": src_port,
+                        "dst_ip": dst_ip, "dst_port": dst_port,
+                        "pid": pid, "user": user})
+
+    for line in text.splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:]
+        if tag == "p":
+            flush(); cur = {}; pid = val; user = None
+        elif tag == "L":
+            user = val
+        elif tag == "f":
+            flush(); cur = {}
+        elif tag == "n":
+            cur["n"] = val
+        elif tag == "t":
+            cur["t"] = val
+        elif tag == "T" and val.startswith("ST="):
+            cur["st"] = val[3:]
+    flush()
+    return sockets
+
+
+def _darwin_proc_info(pids):
+    procs = {}
+    fmt = "pid=,ppid=,user=,pcpu=,pmem=,vsz=,rss=,tty=,stat=,time=,comm="
+    for i in range(0, len(pids), 400):  # keep argv short
+        res = subprocess.run(["/bin/ps", "-o", fmt, "-p", ",".join(pids[i:i + 400])],
+                             capture_output=True, text=True)
+        for line in res.stdout.splitlines():
+            f = line.split(None, 10)  # comm is last: it may contain spaces
+            if len(f) < 11:
+                continue
+            pid, ppid, user, cpu, mem, vsz, rss, tty, stat, cpu_time, comm = f
+            procs[pid] = {
+                "USER": user, "ID": pid, "PPID": ppid, "%CPU": cpu, "%MEM": mem,
+                "VSZ": vsz, "Memory_Usage": int(rss), "TTY": tty, "STAT": stat,
+                "TIME": cpu_time, "PROCESSNAME": os.path.basename(comm),
+                "EXE": comm if comm.startswith("/") else None,
+            }
+    return procs
+
+
+def _collect_darwin():
+    # Absolute paths on purpose: don't let a poisoned PATH pick the binary.
+    res = subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP", "-F", "pLftnT"],
+                         capture_output=True, text=True)
+    # lsof exits 1 whenever it can't read something (normal without root), so the
+    # return code says nothing about whether the output is usable.
+    sockets = _parse_lsof_f(res.stdout)
+    pids = sorted({s["pid"] for s in sockets if s["pid"]}, key=int)
+    return sockets, _darwin_proc_info(pids)
+
+
+# ---- Windows: iphlpapi / kernel32 / advapi32 via ctypes ---------------------
+
+_DW = ctypes.c_uint32
+_WIN_TCP_STATE = {2: "LISTEN", 5: "ESTABLISHED"}
+
+
+class _TCP4Row(ctypes.Structure):  # MIB_TCPROW_OWNER_PID
+    _fields_ = [("state", _DW), ("local_addr", _DW), ("local_port", _DW),
+                ("remote_addr", _DW), ("remote_port", _DW), ("pid", _DW)]
+
+
+class _TCP6Row(ctypes.Structure):  # MIB_TCP6ROW_OWNER_PID
+    _fields_ = [("local_addr", ctypes.c_ubyte * 16), ("local_scope", _DW),
+                ("local_port", _DW),
+                ("remote_addr", ctypes.c_ubyte * 16), ("remote_scope", _DW),
+                ("remote_port", _DW), ("state", _DW), ("pid", _DW)]
+
+
+class _ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
+    _fields_ = [("dwSize", _DW), ("cntUsage", _DW), ("th32ProcessID", _DW),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", _DW),
+                ("cntThreads", _DW), ("th32ParentProcessID", _DW),
+                ("pcPriClassBase", ctypes.c_int32), ("dwFlags", _DW),
+                ("szExeFile", ctypes.c_wchar * 260)]
+
+
+class _MemCounters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS
+    _fields_ = [("cb", _DW), ("PageFaultCount", _DW),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+
+def _win_port(raw):
+    # port sits in the low 16 bits, network byte order
+    return ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF)
+
+
+def _win_rows(buf, row_type):
+    """MIB_TCPTABLE_OWNER_PID is a DWORD count followed by `count` fixed-size rows."""
+    count = struct.unpack_from("<I", buf, 0)[0]
+    return (row_type * count).from_buffer_copy(buf, 4)
+
+
+def _win_parse_tcp4(buf):
+    return [{"proto": "tcp", "state": _WIN_TCP_STATE[r.state],
+             "src_ip": socket.inet_ntoa(r.local_addr.to_bytes(4, "little")),
+             "src_port": str(_win_port(r.local_port)),
+             "dst_ip": socket.inet_ntoa(r.remote_addr.to_bytes(4, "little")),
+             "dst_port": str(_win_port(r.remote_port)), "pid": str(r.pid)}
+            for r in _win_rows(buf, _TCP4Row) if r.state in _WIN_TCP_STATE]
+
+
+def _win_parse_tcp6(buf):
+    return [{"proto": "tcp6", "state": _WIN_TCP_STATE[r.state],
+             "src_ip": _ip6_str(bytes(r.local_addr)), "src_port": str(_win_port(r.local_port)),
+             "dst_ip": _ip6_str(bytes(r.remote_addr)), "dst_port": str(_win_port(r.remote_port)),
+             "pid": str(r.pid)}
+            for r in _win_rows(buf, _TCP6Row) if r.state in _WIN_TCP_STATE]
+
+
+@functools.lru_cache(maxsize=1)
+def _win():
+    """Bind the Win32 calls once. Explicit argtypes/restype are required: without
+    them 64-bit handles get truncated to 32-bit ints."""
+    c = ctypes
+    api = types.SimpleNamespace(
+        iph=c.WinDLL("iphlpapi", use_last_error=True),
+        k32=c.WinDLL("kernel32", use_last_error=True),
+        adv=c.WinDLL("advapi32", use_last_error=True))
+    api.iph.GetExtendedTcpTable.argtypes = [c.c_void_p, c.POINTER(_DW), c.c_int,
+                                            c.c_uint32, c.c_int, c.c_uint32]
+    api.iph.GetExtendedTcpTable.restype = c.c_uint32
+    k = api.k32
+    k.CreateToolhelp32Snapshot.argtypes = [_DW, _DW]
+    k.CreateToolhelp32Snapshot.restype = c.c_void_p
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [c.c_void_p, c.POINTER(_ProcessEntry)]
+    k.Process32FirstW.restype = k.Process32NextW.restype = c.c_int
+    k.OpenProcess.argtypes = [_DW, c.c_int, _DW]
+    k.OpenProcess.restype = c.c_void_p
+    k.CloseHandle.argtypes = [c.c_void_p]
+    k.CloseHandle.restype = c.c_int
+    k.QueryFullProcessImageNameW.argtypes = [c.c_void_p, _DW, c.c_wchar_p, c.POINTER(_DW)]
+    k.QueryFullProcessImageNameW.restype = c.c_int
+    k.K32GetProcessMemoryInfo.argtypes = [c.c_void_p, c.POINTER(_MemCounters), _DW]
+    k.K32GetProcessMemoryInfo.restype = c.c_int
+    k.TerminateProcess.argtypes = [c.c_void_p, c.c_uint32]
+    k.TerminateProcess.restype = c.c_int
+    a = api.adv
+    a.OpenProcessToken.argtypes = [c.c_void_p, _DW, c.POINTER(c.c_void_p)]
+    a.OpenProcessToken.restype = c.c_int
+    a.GetTokenInformation.argtypes = [c.c_void_p, c.c_int, c.c_void_p, _DW, c.POINTER(_DW)]
+    a.GetTokenInformation.restype = c.c_int
+    a.LookupAccountSidW.argtypes = [c.c_wchar_p, c.c_void_p, c.c_wchar_p, c.POINTER(_DW),
+                                    c.c_wchar_p, c.POINTER(_DW), c.POINTER(c.c_int)]
+    a.LookupAccountSidW.restype = c.c_int
+    return api
+
+
+def _win_table(api, family):
+    size = _DW(0)
+    api.iph.GetExtendedTcpTable(None, ctypes.byref(size), 0, family, 5, 0)  # 5 = OWNER_PID_ALL
+    for _ in range(6):  # the table can grow between the two calls
+        buf = ctypes.create_string_buffer(max(size.value, 4))
+        rc = api.iph.GetExtendedTcpTable(buf, ctypes.byref(size), 0, family, 5, 0)
+        if rc == 0:
+            return buf.raw[:size.value]
+        if rc != 122:  # ERROR_INSUFFICIENT_BUFFER
+            raise OSError(rc, f"GetExtendedTcpTable failed with error {rc}")
+    raise OSError("TCP table kept growing; giving up")
+
+
+def _win_toolhelp(api):
+    """One snapshot gives name + parent pid for every process."""
+    snap = api.k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if snap in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    out = {}
+    try:
+        entry = _ProcessEntry()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry)
+        ok = api.k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            out[str(entry.th32ProcessID)] = {"name": entry.szExeFile,
+                                             "ppid": str(entry.th32ParentProcessID)}
+            ok = api.k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        api.k32.CloseHandle(snap)
+    return out
+
+
+def _win_owner(api, proc_handle):
+    """'DOMAIN\\user' from the process token, or None when access is denied."""
+    token = ctypes.c_void_p()
+    if not api.adv.OpenProcessToken(proc_handle, 0x8, ctypes.byref(token)):  # TOKEN_QUERY
+        return None
+    try:
+        need = _DW(0)
+        api.adv.GetTokenInformation(token, 1, None, 0, ctypes.byref(need))  # 1 = TokenUser
+        if not need.value:
+            return None
+        buf = ctypes.create_string_buffer(need.value)
+        if not api.adv.GetTokenInformation(token, 1, buf, need.value, ctypes.byref(need)):
+            return None
+        sid = ctypes.c_void_p.from_buffer(buf).value  # TOKEN_USER starts with the SID pointer
+        name_len, dom_len = _DW(256), _DW(256)
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        use = ctypes.c_int()
+        if not api.adv.LookupAccountSidW(None, sid, name, ctypes.byref(name_len),
+                                         domain, ctypes.byref(dom_len), ctypes.byref(use)):
+            return None
+        return f"{domain.value}\\{name.value}" if domain.value else name.value
+    finally:
+        api.k32.CloseHandle(token)
+
+
+def _win_proc_info(api, pid, snap_entry):
+    name = (snap_entry or {}).get("name", "")
+    info = {"USER": "", "ID": str(pid), "PPID": (snap_entry or {}).get("ppid"),
+            "PROCESSNAME": name[:-4] if name.lower().endswith(".exe") else name,
+            "EXE": None, "Memory_Usage": None}
+    if pid in (0, 4):
+        info["USER"] = "NT AUTHORITY\\SYSTEM"
+        return info
+    h = api.k32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return info  # protected process, or not elevated
+    try:
+        size = _DW(32768)
+        path = ctypes.create_unicode_buffer(size.value)
+        if api.k32.QueryFullProcessImageNameW(h, 0, path, ctypes.byref(size)):
+            info["EXE"] = path.value
+        mem = _MemCounters()
+        mem.cb = ctypes.sizeof(_MemCounters)
+        if api.k32.K32GetProcessMemoryInfo(h, ctypes.byref(mem), mem.cb):
+            info["Memory_Usage"] = mem.WorkingSetSize // 1024
+        info["USER"] = _win_owner(api, h) or ""
+    finally:
+        api.k32.CloseHandle(h)
+    return info
+
+
+def _collect_windows():
+    api = _win()
+    sockets = _win_parse_tcp4(_win_table(api, 2)) + _win_parse_tcp6(_win_table(api, 23))
+    snap = _win_toolhelp(api)
+    procs = {}
+    for s in sockets:
+        pid = s["pid"]
+        if pid not in procs:
+            procs[pid] = _win_proc_info(api, int(pid), snap.get(pid))
+    return sockets, procs
+
+
+def collect_snapshot():
+    if sys.platform == "win32":
+        return _collect_windows()
+    if sys.platform.startswith("linux"):
+        return _collect_linux()
+    if sys.platform == "darwin":
+        return _collect_darwin()
+    raise RuntimeError(f"unsupported platform: {sys.platform}")
+
+
 def get_hostname():
     """Retrieve the system hostname."""
     return socket.gethostname()
 
-def parse_netstat():
-    """Parses netstat output for active network connections."""
-    if sys.platform == "win32":
-        cmd = [netstat_path, "-ano"]
-        keys = ["proto", "src", "dst", "state", "pid"]
-    elif sys.platform == "darwin":
-        cmd = ["lsof", "-i", "-nP"]
-        keys = ["process_name", "pid","user","file_descriptor","socket_type","kernel_device", "sizeof", "proto","conn_details"]
 
-    else:  # Linux
-        cmd = ["netstat", "-tunpa"]
-        keys = ["proto", "recv-q", "send-q", "src", "dst", "state", "pid"]
+def run_scan(timestamp, hostname, proc_cache, process_info):
+    """One collection pass.
 
+    proc_cache maps a socket key -> its record for every socket seen on the
+    previous pass. A socket is reported as a new connection the first time its
+    key appears (so a long-lived process opening a *new* connection is caught),
+    and as closed when its key disappears. Pass [] / {} to treat everything as new.
+    """
+    prev = proc_cache if isinstance(proc_cache, dict) else {}
     try:
-        output = subprocess.check_output(cmd, universal_newlines=True).strip()
-    except subprocess.CalledProcessError as e:
-        print(f"[ERROR] Failed to execute netstat: {e}", file=sys.stderr)
-        return []
+        sockets, procs = collect_snapshot()
+    except Exception as exc:
+        # Fail loudly but keep state: a failed read must not look like "everything closed".
+        print(f"[ERROR] Socket collection failed: {exc}", file=sys.stderr)
+        return prev, {"connections": [], "processes": {}, "matched": [], "exited": []}
 
-    lines = output.split("\n")[2:]  # Skip headers
-    results = []
-    if sys.platform == "darwin":
+    now = datetime.now(timezone.utc).isoformat()
+    current, new_conns = {}, []
+    for s in sockets:
+        key = (s["pid"], s["proto"], s["src_ip"], s["src_port"], s["dst_ip"], s["dst_port"])
+        if key in prev:
+            current[key] = prev[key]  # keep the original first_seen
+            continue
+        rec = dict(procs.get(s["pid"]) or _unknown_proc(s))
+        if rec.get("USER") is None:
+            rec["USER"] = s.get("user")
+        rec.update(proto=s["proto"], state=s["state"],
+                   src_ip=s["src_ip"], src_port=s["src_port"],
+                   dst_ip=s["dst_ip"], dst_port=s["dst_port"],
+                   first_seen=now, last_seen=None)
+        current[key] = rec
+        new_conns.append(rec)
 
-        for line in lines:
-            columns = re.split(r"\s+", line.strip())  # Handle multiple spaces
-            if len(columns) < len(keys):
-                continue  # Skip malformed lines
+    exited = []
+    for key, rec in prev.items():
+        if key in current:
+            continue
+        rec["last_seen"] = now
+        exited.append(rec)
+        print(f"[INFO] Socket closed: {rec.get('PROCESSNAME')} (PID {rec.get('ID')}) "
+              f"{rec['src_ip']}:{rec['src_port']} -> {rec['dst_ip']}:{rec['dst_port']} at {now}")
+        # Only persist what matters: listeners and off-host connections, not every
+        # loopback/ephemeral close (browsers alone would flood the log).
+        if rec["state"] == "LISTEN" or not _is_local(rec["dst_ip"]):
+            save_to_task_log(rec)
 
-            conn_info = dict(zip(keys, columns))
-
-            conn_data = conn_info["conn_details"].split(" ")
-
-            conn_info["state"] = conn_data[1] if len(conn_data) > 1 else "UNKNOWN"
-
-            ip_data = tuple([parts.split(":")[0] for parts in conn_data[0].split("->")])
-
-            src_ip, dst_ip = ip_data if len(ip_data) == 2 else tuple(list(ip_data)*2)
-            
-            conn_info["src"] = src_ip
-
-            conn_info["dst"] = dst_ip
-
-            results.append(conn_info)
-
-    else:
-        for line in lines:
-            columns = re.split(r"\s+", line.strip())  # Handle multiple spaces
-            if len(columns) < len(keys):
-                continue  # Skip malformed lines
-
-            conn_info = dict(zip(keys, columns))
-
-            # Ensure source and destination are not the same (same host issue)
-            # src_ip_raw = conn_info["src"].split(":")[0]
-            # dst_ip_raw = conn_info["dst"].split(":")[0]
-            
-            # src_ip, dst_ip = src_ip_raw if "[" != src_ip_raw else "127.0.0.1", dst_ip_raw if "[" != dst_ip_raw else "127.0.0.1"
-            
-            # if src_ip == dst_ip:
-            #     continue
-            # src parsing
-            
-            results.append(conn_info)
-
-    return results
-def run_scan(timestamp,hostname,proc_cache,process_info):
-    
-    # process_info = {
-    #     "connections":[],
-    #     "processes":[],
-    #     "matched":[]
-    # }
-    old_process_info = process_info.copy()
-
-    process_info = {
-        "connections":[],
-        "processes":[],
-        "matched":[],
-        "exited":[],
-    }
-
-    
-    process_running = parse_ps_data()
-    
-    connections = parse_netstat()
-    
-    process_info["processes"] = process_running
-
-    prev_cache = copy.copy(proc_cache)
-    
-    proc_cache = []
-
-    laterals = []
-
-    check_v4v6 = lambda socket_vercheck: socket_vercheck[0] if len(socket_vercheck) == 2 else ":".join(socket_vercheck[:-1])
-    
-    for conn in connections:
-
-        src = conn["src"].split(":")
-        
-        dst = conn["dst"].split(":")
-
-        src_ip = check_v4v6(src) # detect if the IP isn't hexadecimal, if it is, join
-    
-        dst_ip = check_v4v6(dst) # detect if the IP isn't hexadecimal, if it is, join
-        
-        if conn.get("state", "").upper().startswith("LISTEN") or conn.get("state", "").upper() == "ESTABLISHED":
-            
-            final_pid = conn['pid']
-            
-            if sys.platform == "linux":
-                
-                final_pid = conn["pid"].split('/')[0] if "/" in conn["pid"] else "UNREADABLE"
-
-            if final_pid != "UNREADABLE" or final_pid in process_running.keys():
-                try:
-                    process_running[final_pid]["state"] = conn.get("state","").upper()
-                except KeyError:
-                    continue  # Skip if the PID is not in process_running
-                # if sys.platform == "linux":
-
-                #     process_running[final_pid]["parent_id"] = process_id_enhancement(final_pid)["parent_pid"]
-
-                process_running[final_pid]["first_seen"] = datetime.now(timezone.utc).isoformat()
-                
-                process_running[final_pid]["last_seen"] = None
+    return current, {"connections": new_conns, "processes": procs, "matched": [], "exited": exited}
 
 
-                if final_pid in proc_cache or final_pid not in process_running.keys():
-                    # prevent duplicates, should be more advanced based on the smallest PID?
-                    continue
-                proc_cache.append(final_pid)
-                
-                if final_pid in prev_cache:
-                    # prevent duplicates for entries.
-                    continue
-                process_running[final_pid]["dst_port"] = dst[-1]
-
-                process_running[final_pid]["src_port"] = src[-1]
-
-                process_running[final_pid]["dst_ip"] = dst_ip
-
-                process_running[final_pid]["src_ip"] = src_ip
-                
-                process_info["connections"].append(process_running[final_pid])
-
-                process_info["processes"][final_pid] = process_running[final_pid]
-    
-    missing = list(set(prev_cache).difference(set(proc_cache)))
-
-    for items in missing:
-        print(f"[INFO] Process {items} has exited..", end=' ')
-
-        if items in old_process_info["processes"].keys():
-            
-            old_process_info["processes"][items]["last_seen"] = datetime.now(timezone.utc).isoformat()
-
-            process_info["exited"].append(old_process_info["processes"][items])
-            
-            beat = old_process_info["processes"][items]
-            
-            process_name = beat.get("PROCESSNAME")
-            
-            last_seen = beat.get("last_seen")
-            
-            PID = beat.get("ID")
-            
-            memory = beat.get("Memory_Usage")
-
-            printout = f"ProcessName: {process_name} at {last_seen} with a PID of {PID}. Memory: {memory} kb"
-            print(printout)
-            save_to_task_log(old_process_info["processes"][items])
-
-        else:
-            print("")
-    
-    
-    
-    return proc_cache,process_info
 def stamp_process(process):
     """Stamp process with information."""
     return {**process, 
@@ -401,7 +703,18 @@ def print_process_info(beat):
         
 def kill_windows_task(pid):
     try:
-        subprocess.check_output(["taskkill", "/F", "/PID", str(pid)])
+        pid = int(pid)
+        if pid in (0, 4, os.getpid()):
+            raise ValueError(f"refusing to kill PID {pid}")
+        api = _win()
+        h = api.k32.OpenProcess(0x0001, 0, pid)  # PROCESS_TERMINATE
+        if not h:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not api.k32.TerminateProcess(h, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            api.k32.CloseHandle(h)
     except Exception as e:
         print(e)
 def save_to_task_log(procdata):
@@ -415,18 +728,14 @@ def init_task_log():
 
 def kill_unix_task(pid):
     try:
-        subprocess.check_output(["kill", "-9", str(pid)])
+        if pid is None:
+            raise ValueError("socket owner unknown (run as root to resolve it)")
+        pid = int(pid)
+        if pid in (0, 1, os.getpid()):
+            raise ValueError(f"refusing to kill PID {pid}")
+        os.kill(pid, signal.SIGKILL)
     except Exception as e:
         print(e)
-def fetch_specific_process(pid):
-    spec_pid = ["wmic", "process", "where", f"processId={pid}", "get", "name"]
-    try:
-        get_name = subprocess.check_output(spec_pid, universal_newlines=True).strip().split("\n")[-1]
-        print(get_name.split("\n"))
-    except Exception as e:
-        print(e)
-    print("NAME: ",get_name)
-    return get_name
 
 def pql_query(query: str, heartbeat_data: list, ps_list: list):
     # Query Format
@@ -448,14 +757,13 @@ def pql_query(query: str, heartbeat_data: list, ps_list: list):
         notation = params["parent"]
         ip_list(notation)
         return
-    loopb = ("127.0.0.1","[::]","[::1]","0.0.0.0")
     query_exec = lambda beat_arg: all((
-        beat_arg["PROCESSNAME"] == params["child"] if params["child"] !='*' else True,
+        _proc_matches(beat_arg, params["child"]),
         beat_arg["dst_ip"] not in GLOBAL_IP_WHITELIST if params["command"] == "Kill" else True, # Whitelist only concerns task kill activity
         any((
             beat_arg["dst_ip"] == params["dst_host"] if params["dst_host"] !='*' else True,
-            beat_arg["dst_ip"] in ip_list(params["dst_host"]) if params["dst_host"] !='*' and beat_arg["dst_ip"] not in loopb else False,
-            beat_arg["dst_ip"] not in loopb if params["dst_host"] =='nonlocal' else False
+            beat_arg["dst_ip"] in ip_list(params["dst_host"]) if params["dst_host"] !='*' and not _is_local(beat_arg["dst_ip"]) else False,
+            not _is_local(beat_arg["dst_ip"]) if params["dst_host"] =='nonlocal' else False
             
         )),
         any((
@@ -518,7 +826,7 @@ def wrap_loop_func():
 if __name__ == "__main__":
     init_task_log()
     load_receivers()
-    print("""
+    print(r"""
        _____            _    ______ __  __ 
   / ____|          | |  |  ____|  \/  |
  | (___   ___   ___| | _| |__  | \  / |
@@ -655,6 +963,3 @@ if __name__ == "__main__":
                 raise Exception(e)
                 #print(f"[ERROR] An error occurred: {e}", file=sys.stderr)
                 continue
-
-
-
