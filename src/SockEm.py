@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import types
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -305,10 +306,24 @@ def _linux_proc_info(pid, uptime):
         "VSZ": str(vsz_kb), "Memory_Usage": rss_kb, "TTY": tty, "STAT": state,
         "START": time.strftime("%H:%M" if elapsed < 86400 else "%b%d", started),
         "TIME": f"{int(cpu_s // 60)}:{int(cpu_s % 60):02d}",
-        "PROCESSNAME": comm, "EXE": exe,
+        "PROCESSNAME": comm, "EXE": exe,"MD5_FILE_HASH":_calculate_hash(exe)
     }
 
+def _calculate_hash(file_path: str):
 
+    algorithm = "md5"
+
+    hash_func = hashlib.new(algorithm)
+    try:
+        with open(file_path, 'rb') as file:
+            # Read the file in chunks of 8192 bytes
+            while chunk := file.read(8192):
+                hash_func.update(chunk)
+        
+        return hash_func.hexdigest()
+    except:
+        return None
+    
 def _collect_linux():
     sockets = _linux_read_tcp()
     _linux_resolve_owners(sockets)
@@ -569,9 +584,10 @@ def _win_owner(api, proc_handle):
 
 def _win_proc_info(api, pid, snap_entry):
     name = (snap_entry or {}).get("name", "")
+    proc_name = name[:-4] if name.lower().endswith(".exe") else name
     info = {"USER": "", "ID": str(pid), "PPID": (snap_entry or {}).get("ppid"),
-            "PROCESSNAME": name[:-4] if name.lower().endswith(".exe") else name,
-            "EXE": None, "Memory_Usage": None}
+            "PROCESSNAME": proc_name,
+            "EXE": None, "Memory_Usage": None,"MD5_FILE_HASH":_calculate_hash(proc_name)}
     if pid in (0, 4):
         info["USER"] = "NT AUTHORITY\\SYSTEM"
         return info
