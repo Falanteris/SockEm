@@ -587,7 +587,7 @@ def _win_proc_info(api, pid, snap_entry):
     proc_name = name[:-4] if name.lower().endswith(".exe") else name
     info = {"USER": "", "ID": str(pid), "PPID": (snap_entry or {}).get("ppid"),
             "PROCESSNAME": proc_name,
-            "EXE": None, "Memory_Usage": None,"MD5_FILE_HASH":_calculate_hash(proc_name)}
+            "EXE": None, "Memory_Usage": None}
     if pid in (0, 4):
         info["USER"] = "NT AUTHORITY\\SYSTEM"
         return info
@@ -599,6 +599,7 @@ def _win_proc_info(api, pid, snap_entry):
         path = ctypes.create_unicode_buffer(size.value)
         if api.k32.QueryFullProcessImageNameW(h, 0, path, ctypes.byref(size)):
             info["EXE"] = path.value
+            info["MD5_FILE_HASH"] = _calculate_hash(path.value)
         mem = _MemCounters()
         mem.cb = ctypes.sizeof(_MemCounters)
         if api.k32.K32GetProcessMemoryInfo(h, ctypes.byref(mem), mem.cb):
